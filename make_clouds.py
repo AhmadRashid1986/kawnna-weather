@@ -395,7 +395,7 @@ def main() -> None:
         "updated": meta["run"],
         "latest": frames[-1]["t"] if frames else None,
         "frames": frames,
-        "credit": "Clouds: NOAA/NESDIS GMGSI (NOAA Open Data Dissemination); polar caps: NASA GIBS, part of EOSDIS.",
+        "credit": "Clouds: NOAA/NESDIS GMGSI (NOAA Open Data Dissemination)" + ("; polar caps: NASA GIBS, part of EOSDIS." if meta.get("gibs_used") else "."),
     }
     with open(f"{OUT}/manifest.json", "w") as f:
         json.dump(manifest, f, indent=1)
