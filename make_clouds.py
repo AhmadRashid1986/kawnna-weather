@@ -318,6 +318,7 @@ def polar_caps(day: dt.date) -> tuple[np.ndarray, np.ndarray] | None:
 
 # ---------------------------------------------------------------------------------------------------------------
 EDGE = None  # weight of the geostationary data by latitude (set in main)
+USE_POLAR = False
 
 
 def save(cover: np.ndarray, path: str, W: int, H: int, weight: np.ndarray | None = None) -> None:
@@ -338,7 +339,11 @@ def main() -> None:
     meta["hours_found"] = len(hours)
     polar = None
     try:
-        polar = polar_caps(now.date())
+        # Off (Dec 10): NASA's daily polar composite works (from this date) but is a patchwork of satellite passes
+        # taken hours apart, which shows as rectangular seams near the poles; the website's own clouds look better
+        # there. Set USE_POLAR = True to bring it back.
+        if USE_POLAR:
+            polar = polar_caps(now.date())
     except Exception:  # noqa: BLE001
         meta["notes"].append("polar: " + traceback.format_exc()[-400:])
     lat_out = 90.0 - (np.arange(H_BIG) + 0.5) * 180.0 / H_BIG
