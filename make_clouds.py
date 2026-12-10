@@ -1,0 +1,317 @@
+"""Hourly real cloud images for Kawnna.com.
+
+Sources (both free, public):
+  * NOAA/NESDIS Global Mosaic of Geostationary Satellite Imagery (GMGSI), longwave infrared, hourly, ~60°N–60°S,
+    from the NOAA Open Data Dissemination bucket on AWS (s3://noaa-gmgsi-pds, no account needed).
+  * NASA GIBS (Global Imagery Browse Services), polar-orbiter infrared brightness temperature, for the polar caps
+    the geostationary satellites cannot see well.
+
+Output (published by GitHub Pages from the gh-pages branch, rebuilt each run with no history):
+  frames/YYYYMMDDHH.webp   1024×512 cloud cover for the last 24 hours (weather loop)
+  latest.webp              2048×1024 cloud cover of the newest hour
+  manifest.json            list of frames (UTC times), the newest time, credits
+  meta.json                diagnostics (file structure, which polar layers worked) for maintenance
+
+Cloud cover images: equirectangular (longitude −180…180 left→right, latitude 90…−90 top→bottom),
+grey = cloud amount (0 clear … 255 thick cloud), alpha = 255 where real data exists, 0 where there is none
+(the website then falls back to its own generated clouds there).
+"""
+from __future__ import annotations
+
+import datetime as dt
+import io
+import json
+import os
+import re
+import sys
+import traceback
+import urllib.request
+import xml.etree.ElementTree as ET
+
+import numpy as np
+from PIL import Image
+
+BUCKET = "https://noaa-gmgsi-pds.s3.amazonaws.com"
+OUT = sys.argv[1] if len(sys.argv) > 1 else "site"
+HOURS = 24
+W_LOOP, H_LOOP = 1024, 512
+W_BIG, H_BIG = 2048, 1024
+UA = {"User-Agent": "kawnna-weather/1.0 (+https://github.com/AhmadRashid1986/kawnna-weather)"}
+meta: dict = {"run": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "notes": []}
+
+
+def get(url: str, timeout: int = 120) -> bytes:
+    req = urllib.request.Request(url, headers=UA)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# NOAA GMGSI: list and read the hourly files
+def list_hours(now: dt.datetime) -> list[tuple[dt.datetime, str]]:
+    keys: list[tuple[dt.datetime, str]] = []
+    for back in range(0, 3):  # today and the two days before (covers 24 h even soon after midnight)
+        day = (now - dt.timedelta(days=back)).strftime("%Y/%m/%d")
+        xml = get(f"{BUCKET}/?list-type=2&prefix=GMGSI_LW/{day}/").decode()
+        for k in re.findall(r"<Key>([^<]+\.nc)</Key>", xml):
+            m = re.search(r"_s(\d{10})", k)
+            if m:
+                keys.append((dt.datetime.strptime(m.group(1), "%Y%m%d%H").replace(tzinfo=dt.timezone.utc), k))
+    keys.sort()
+    return keys[-HOURS:]
+
+
+def read_nc(raw: bytes) -> dict[str, tuple[np.ndarray, dict]]:
+    """All variables of a NetCDF file (NetCDF-4/HDF5 via h5py, or classic NetCDF-3 via scipy)."""
+    out: dict[str, tuple[np.ndarray, dict]] = {}
+    try:
+        import h5py
+        with h5py.File(io.BytesIO(raw), "r") as f:
+            def visit(name, obj):
+                if isinstance(obj, h5py.Dataset) and obj.ndim >= 1:
+                    attrs = {k: (v.decode() if isinstance(v, bytes) else v.tolist() if hasattr(v, "tolist") else v) for k, v in obj.attrs.items()
+                             if k not in ("DIMENSION_LIST", "REFERENCE_LIST")}
+                    out[name] = (np.asarray(obj[()]), attrs)
+            f.visititems(visit)
+        return out
+    except Exception as e:  # noqa: BLE001
+        meta["notes"].append(f"h5py could not read the file ({e}); trying NetCDF-3")
+    from scipy.io import netcdf_file
+    with netcdf_file(io.BytesIO(raw), "r", mmap=False) as f:
+        for name, v in f.variables.items():
+            out[name] = (np.array(v.data), {k: (v2.decode() if isinstance(v2, bytes) else v2) for k, v2 in v._attributes.items()})
+    return out
+
+
+def describe(vars_: dict) -> dict:
+    d = {}
+    for name, (a, attrs) in vars_.items():
+        info = {"shape": list(a.shape), "dtype": str(a.dtype), "attrs": {k: str(v)[:120] for k, v in attrs.items()}}
+        if a.size and np.issubdtype(a.dtype, np.number):
+            fa = a.astype(np.float64)
+            info["min"], info["max"] = float(np.nanmin(fa)), float(np.nanmax(fa))
+        d[name] = info
+    return d
+
+
+def physical(a: np.ndarray, attrs: dict) -> np.ndarray:
+    a = a.astype(np.float32)
+    fill = attrs.get("_FillValue", attrs.get("missing_value"))
+    if fill is not None:
+        a[a == np.float32(np.asarray(fill).ravel()[0])] = np.nan
+    a = a * float(np.asarray(attrs.get("scale_factor", 1.0)).ravel()[0]) + float(np.asarray(attrs.get("add_offset", 0.0)).ravel()[0])
+    for k in ("valid_min", "valid_max"):
+        if k in attrs:
+            v = float(np.asarray(attrs[k]).ravel()[0])
+            a[(a < v) if k == "valid_min" else (a > v)] = np.nan
+    return a
+
+
+def pick(vars_: dict):
+    """The image variable and its latitude/longitude (by name and shape)."""
+    lat = lon = None
+    for name, (a, attrs) in vars_.items():
+        n = name.lower().split("/")[-1]
+        if lat is None and (n in ("lat", "latitude") or str(attrs.get("standard_name", "")).lower() == "latitude"):
+            lat = physical(a, attrs)
+        elif lon is None and (n in ("lon", "longitude") or str(attrs.get("standard_name", "")).lower() == "longitude"):
+            lon = physical(a, attrs)
+    best = None
+    for name, (a, attrs) in vars_.items():
+        s = np.squeeze(a)
+        n = name.lower().split("/")[-1]
+        if s.ndim != 2 or n in ("lat", "latitude", "lon", "longitude"):
+            continue
+        if best is None or s.size > best[1].size:
+            best = (name, s, attrs)
+    if best is None or lat is None or lon is None:
+        raise RuntimeError("could not find image/lat/lon variables")
+    return best[0], physical(best[1], best[2]), best[2], np.squeeze(lat), np.squeeze(lon)
+
+
+def to_equirect(img: np.ndarray, lat: np.ndarray, lon: np.ndarray, W: int, H: int) -> np.ndarray:
+    """Nearest-neighbour resample onto a regular latitude/longitude grid (any separable source grid: regular,
+    Mercator, 1-D or 2-D coordinate arrays). Outside the source: NaN."""
+    if lat.ndim == 2:
+        lat1 = np.nanmean(lat, axis=1) if np.nanstd(lat, axis=1).mean() < np.nanstd(lat, axis=0).mean() else np.nanmean(lat, axis=0)
+        lat_is_rows = np.nanstd(lat, axis=1).mean() < np.nanstd(lat, axis=0).mean()
+    else:
+        lat1, lat_is_rows = lat, (lat.size == img.shape[0])
+    lon1 = (np.nanmean(lon, axis=0) if lat_is_rows else np.nanmean(lon, axis=1)) if lon.ndim == 2 else lon
+    if not lat_is_rows:
+        img = img.T
+    lon1 = ((lon1 + 180.0) % 360.0) - 180.0
+    oy = 90.0 - (np.arange(H) + 0.5) * 180.0 / H
+    ox = -180.0 + (np.arange(W) + 0.5) * 360.0 / W
+    # rows: nearest source latitude (works for increasing or decreasing order)
+    order = np.argsort(lat1)
+    ls = lat1[order]
+    iy = np.clip(np.searchsorted(ls, oy), 1, len(ls) - 1)
+    iy = np.where(np.abs(ls[iy - 1] - oy) < np.abs(ls[iy] - oy), iy - 1, iy)
+    rows = order[iy]
+    ok_y = (oy >= np.nanmin(lat1) - 0.5) & (oy <= np.nanmax(lat1) + 0.5)
+    ordx = np.argsort(lon1)
+    xs = lon1[ordx]
+    ix = np.clip(np.searchsorted(xs, ox), 1, len(xs) - 1)
+    ix = np.where(np.abs(xs[ix - 1] - ox) < np.abs(xs[ix] - ox), ix - 1, ix)
+    cols = ordx[ix]
+    out = img[rows][:, cols]
+    out[~ok_y, :] = np.nan
+    return out
+
+
+def cover_from_ir(t: np.ndarray, kelvin: bool) -> np.ndarray:
+    """Cloud amount 0…1 from infrared: clouds are colder than the ground under them. The clear-sky reference is
+    the warm end of each latitude band (95th percentile), so cold winter land or high plateaus are not cloud."""
+    v = t if kelvin else -t  # counts: brighter = colder, so flip to "warmer = larger"
+    H = v.shape[0]
+    ref = np.full(H, np.nan, np.float32)
+    band = max(4, H // 90)
+    for y in range(H):
+        s = v[max(0, y - band): y + band + 1]
+        s = s[np.isfinite(s)]
+        if s.size > 50:
+            ref[y] = np.percentile(s, 95)
+    span = 40.0 if kelvin else 0.16 * float(np.nanmax(t) - np.nanmin(t))
+    lo = 6.0 if kelvin else span * 0.15
+    d = ref[:, None] - v
+    c = np.clip((d - lo) / span, 0.0, 1.0)
+    c = c * c * (3 - 2 * c)
+    c[~np.isfinite(v)] = np.nan
+    return c
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# NASA GIBS: polar caps from polar-orbiting satellites (several passes a day)
+GIBS_LAYERS = [  # tried in order; the first that answers with data is used
+    "VIIRS_NOAA20_Brightness_Temp_BandI5_Night", "VIIRS_NOAA20_Brightness_Temp_BandI5_Day",
+    "VIIRS_SNPP_Brightness_Temp_BandI5_Night", "VIIRS_SNPP_Brightness_Temp_BandI5_Day",
+    "MODIS_Terra_Brightness_Temp_Band31_Night", "MODIS_Terra_Brightness_Temp_Band31_Day",
+    "MODIS_Aqua_Brightness_Temp_Band31_Night", "MODIS_Aqua_Brightness_Temp_Band31_Day",
+]
+
+
+def gibs_colormap(layer: str) -> list[tuple[tuple[int, int, int], float]] | None:
+    try:
+        x = ET.fromstring(get(f"https://gibs.earthdata.nasa.gov/colormaps/v1.3/{layer}.xml", 60))
+    except Exception as e:  # noqa: BLE001
+        meta["notes"].append(f"colormap {layer}: {e}")
+        return None
+    out = []
+    for e in x.iter():
+        if e.tag.endswith("ColorMapEntry") and e.get("rgb") and e.get("value") and e.get("transparent", "false") != "true":
+            nums = re.findall(r"-?\d+\.?\d*", e.get("value"))
+            if nums:
+                rgb = tuple(int(c) for c in e.get("rgb").split(","))
+                out.append((rgb, float(np.mean([float(n) for n in nums[:2]]))))
+    return out or None
+
+
+def polar_caps(day: dt.date) -> tuple[np.ndarray, np.ndarray] | None:
+    """Brightness temperature (K) for the whole globe from the polar orbiters (NaN = no data), combining the
+    layers that work. Data from today if available, else yesterday."""
+    acc = np.full((H_BIG, W_BIG), np.nan, np.float32)
+    used = []
+    for d in (day, day - dt.timedelta(days=1)):
+        for layer in GIBS_LAYERS:
+            cmap = gibs_colormap(layer)
+            if not cmap:
+                continue
+            url = ("https://gibs.earthdata.nasa.gov/wms/epsg4326/best/wms.cgi?SERVICE=WMS&REQUEST=GetMap&VERSION=1.3.0"
+                   f"&LAYERS={layer}&STYLES=&CRS=EPSG:4326&BBOX=-90,-180,90,180&WIDTH={W_BIG}&HEIGHT={H_BIG}"
+                   f"&FORMAT=image/png&TRANSPARENT=TRUE&TIME={d.isoformat()}")
+            try:
+                im = np.asarray(Image.open(io.BytesIO(get(url, 180))).convert("RGBA")).astype(np.int32)
+            except Exception as e:  # noqa: BLE001
+                meta["notes"].append(f"GIBS {layer} {d}: {e}")
+                continue
+            ok = im[..., 3] > 0
+            if ok.sum() < 1000:
+                meta["notes"].append(f"GIBS {layer} {d}: empty")
+                continue
+            cols = np.array([c for c, _ in cmap], np.int32)
+            vals = np.array([v for _, v in cmap], np.float32)
+            px = im[..., :3][ok]
+            # nearest colour in the palette → temperature
+            best = np.zeros(len(px), np.int32)
+            bestd = np.full(len(px), 1 << 30, np.int64)
+            for i, c in enumerate(cols):
+                dd = ((px - c) ** 2).sum(axis=1)
+                m = dd < bestd
+                best[m], bestd[m] = i, dd[m]
+            t = np.full((H_BIG, W_BIG), np.nan, np.float32)
+            t[ok] = vals[best]
+            if np.nanmax(t) < 150:  # palette in °C
+                t += 273.15
+            fillm = np.isnan(acc) & np.isfinite(t)
+            acc[fillm] = t[fillm]
+            used.append(f"{layer}@{d}")
+        if used:
+            break
+    meta["gibs_used"] = used
+    if not used:
+        return None
+    return acc, np.isfinite(acc)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+def save(cover: np.ndarray, path: str, W: int, H: int) -> None:
+    img = Image.fromarray(np.stack([
+        np.nan_to_num(cover * 255, nan=0).astype(np.uint8),
+        np.where(np.isfinite(cover), 255, 0).astype(np.uint8)], -1), "LA").resize((W, H), Image.BILINEAR)
+    img.convert("RGBA").save(path, "WEBP", quality=82, method=6)
+
+
+def main() -> None:
+    os.makedirs(f"{OUT}/frames", exist_ok=True)
+    now = dt.datetime.now(dt.timezone.utc)
+    hours = list_hours(now)
+    meta["hours_found"] = len(hours)
+    polar = None
+    try:
+        polar = polar_caps(now.date())
+    except Exception:  # noqa: BLE001
+        meta["notes"].append("polar: " + traceback.format_exc()[-400:])
+    lat_out = 90.0 - (np.arange(H_BIG) + 0.5) * 180.0 / H_BIG
+    pw = np.clip((np.abs(lat_out) - 55.0) / 10.0, 0.0, 1.0)[:, None]  # polar orbiters take over from 55° to 65°
+    if polar is not None:
+        pcov = cover_from_ir(polar[0], True)
+    frames = []
+    for i, (t, key) in enumerate(hours):
+        name = t.strftime("%Y%m%d%H")
+        try:
+            vars_ = read_nc(get(f"{BUCKET}/{key}", 300))
+            if i == len(hours) - 1:
+                meta["nc_structure"] = describe(vars_)
+            vname, img, attrs, lat, lon = pick(vars_)
+            units = str(attrs.get("units", "")).lower()
+            kelvin = units in ("k", "kelvin") or (np.nanmedian(img) > 150 and np.nanmax(img) < 350)
+            eq = to_equirect(img, lat, lon, W_BIG, H_BIG)
+            cov = cover_from_ir(eq, kelvin)
+            if polar is not None:
+                both = np.isfinite(cov) & np.isfinite(pcov)
+                mix = np.where(both, cov * (1 - pw) + pcov * pw, np.where(np.isfinite(cov), cov, pcov))
+                cov = np.where(np.isfinite(cov) | np.isfinite(pcov), mix, np.nan)
+            save(cov, f"{OUT}/frames/{name}.webp", W_LOOP, H_LOOP)
+            frames.append({"t": t.strftime("%Y-%m-%dT%H:00Z"), "file": f"frames/{name}.webp"})
+            if i == len(hours) - 1:
+                save(cov, f"{OUT}/latest.webp", W_BIG, H_BIG)
+                meta["image_variable"] = vname
+                meta["kelvin"] = bool(kelvin)
+        except Exception:  # noqa: BLE001
+            meta["notes"].append(f"{key}: " + traceback.format_exc()[-600:])
+    manifest = {
+        "updated": meta["run"],
+        "latest": frames[-1]["t"] if frames else None,
+        "frames": frames,
+        "credit": "Clouds: NOAA/NESDIS GMGSI (NOAA Open Data Dissemination); polar caps: NASA GIBS, part of EOSDIS.",
+    }
+    with open(f"{OUT}/manifest.json", "w") as f:
+        json.dump(manifest, f, indent=1)
+    with open(f"{OUT}/meta.json", "w") as f:
+        json.dump(meta, f, indent=1, default=str)
+    print(json.dumps({"frames": len(frames), "notes": meta["notes"][:5]}, indent=1))
+
+
+if __name__ == "__main__":
+    main()
