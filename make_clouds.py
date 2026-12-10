@@ -240,7 +240,9 @@ def colormap_url(layer: str) -> str | None:
     block = _CAPS[start:end]
     hrefs = re.findall(r'xlink:href="([^"]+)"', block)
     # diagnostics for maintenance: every link the layer lists (colormap, legend, …) and its metadata roles
-    meta.setdefault("gibs_links", {})[layer] = {"hrefs": hrefs[:12], "roles": re.findall(r'xlink:role="([^"]+)"', block)[:12]}
+    hrefs += re.findall(r"xlink:href='([^']+)'", block) + re.findall(r'(https?://[^"\'<> ]*colormap[^"\'<> ]*)', block, re.I)
+    meta.setdefault("gibs_links", {})[layer] = {"hrefs": hrefs[:12], "block_len": len(block),
+                                                "block_head": re.sub(r"\s+", " ", block[:900])}
     links = [u for u in hrefs if "colormap" in u.lower()]
     best = sorted(links, key=lambda u: (not u.endswith(".xml"), "v1.3" not in u, "v1.2" not in u, u))
     return best[0] if best else None
