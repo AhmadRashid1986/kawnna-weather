@@ -320,10 +320,11 @@ def polar_caps(day: dt.date) -> tuple[np.ndarray, np.ndarray] | None:
 EDGE = None  # weight of the geostationary data by latitude (set in main)
 
 
-def save(cover: np.ndarray, path: str, W: int, H: int) -> None:
+def save(cover: np.ndarray, path: str, W: int, H: int, weight: np.ndarray | None = None) -> None:
     alpha = np.where(np.isfinite(cover), 255.0, 0.0)
-    if EDGE is not None and EDGE.shape[0] == cover.shape[0]:
-        alpha = alpha * EDGE  # soft hand-over to the website's own clouds near the poles
+    w = weight if weight is not None else EDGE
+    if w is not None and w.shape[0] == cover.shape[0]:
+        alpha = alpha * w  # soft hand-over to the website's own clouds where there is no real data
     img = Image.fromarray(np.stack([
         np.nan_to_num(cover * 255, nan=0).astype(np.uint8),
         alpha.astype(np.uint8)], -1), "LA").resize((W, H), Image.BILINEAR)
@@ -345,8 +346,16 @@ def main() -> None:
     # The geostationary view ends near 72°, with blocky edges: fade its weight out from 66° to 71°.
     global EDGE
     EDGE = np.clip((71.0 - np.abs(lat_out)) / 5.0, 0.0, 1.0)[:, None]
+    weight = None
     if polar is not None:
-        pcov = cover_from_ir(polar[0], True)
+        # Polar ice is colder than open sea at the same latitude: compare each place with the warmest spot around
+        # it (about 4°) instead, so the ice sheets of Antarctica and Greenland are not taken for cloud.
+        with np.errstate(all="ignore"):
+            pclear = max_filter(polar[0], 24)
+        pcov = cover_from_ir(polar[0], True, pclear)
+        # Full weight wherever the polar orbiters have data; elsewhere the geostationary fade (EDGE).
+        weight = np.where(np.isfinite(pcov), 1.0, np.broadcast_to(EDGE, pcov.shape))
+        meta["polar_share"] = float(np.isfinite(pcov)[np.abs(lat_out) > 71].mean())
     frames = []
     temps: list[tuple[dt.datetime, np.ndarray]] = []
     for i, (t, key) in enumerate(hours):
@@ -391,10 +400,10 @@ def main() -> None:
                 both = np.isfinite(cov) & np.isfinite(pcov)
                 mix = np.where(both, cov * (1 - pw) + pcov * pw, np.where(np.isfinite(cov), cov, pcov))
                 cov = np.where(np.isfinite(cov) | np.isfinite(pcov), mix, np.nan)
-            save(cov, f"{OUT}/frames/{name}.webp", W_LOOP, H_LOOP)
+            save(cov, f"{OUT}/frames/{name}.webp", W_LOOP, H_LOOP, weight)
             frames.append({"t": t.strftime("%Y-%m-%dT%H:00Z"), "file": f"frames/{name}.webp"})
             if i == len(temps) - 1:
-                save(cov, f"{OUT}/latest.webp", W_BIG, H_BIG)
+                save(cov, f"{OUT}/latest.webp", W_BIG, H_BIG, weight)
         except Exception:  # noqa: BLE001
             meta["notes"].append(f"{name}: " + traceback.format_exc()[-600:])
     manifest = {
