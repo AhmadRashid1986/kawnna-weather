@@ -311,10 +311,16 @@ def polar_caps(day: dt.date) -> tuple[np.ndarray, np.ndarray] | None:
 
 
 # ---------------------------------------------------------------------------------------------------------------
+EDGE = None  # weight of the geostationary data by latitude (set in main)
+
+
 def save(cover: np.ndarray, path: str, W: int, H: int) -> None:
+    alpha = np.where(np.isfinite(cover), 255.0, 0.0)
+    if EDGE is not None and EDGE.shape[0] == cover.shape[0]:
+        alpha = alpha * EDGE  # soft hand-over to the website's own clouds near the poles
     img = Image.fromarray(np.stack([
         np.nan_to_num(cover * 255, nan=0).astype(np.uint8),
-        np.where(np.isfinite(cover), 255, 0).astype(np.uint8)], -1), "LA").resize((W, H), Image.BILINEAR)
+        alpha.astype(np.uint8)], -1), "LA").resize((W, H), Image.BILINEAR)
     img.convert("RGBA").save(path, "WEBP", quality=82, method=6)
 
 
@@ -330,6 +336,9 @@ def main() -> None:
         meta["notes"].append("polar: " + traceback.format_exc()[-400:])
     lat_out = 90.0 - (np.arange(H_BIG) + 0.5) * 180.0 / H_BIG
     pw = np.clip((np.abs(lat_out) - 55.0) / 10.0, 0.0, 1.0)[:, None]  # polar orbiters take over from 55° to 65°
+    # The geostationary view ends near 72°, with blocky edges: fade its weight out from 66° to 71°.
+    global EDGE
+    EDGE = np.clip((71.0 - np.abs(lat_out)) / 5.0, 0.0, 1.0)[:, None]
     if polar is not None:
         pcov = cover_from_ir(polar[0], True)
     frames = []
@@ -344,6 +353,12 @@ def main() -> None:
                 meta["grid"] = grid_check(lat, lon)
             units = str(attrs.get("units", "")).lower()
             if "0-255" in str(attrs.get("long_name", "")) or np.nanmax(img) <= 255.5:
+                # 255 (and 0) mark gaps between the satellites' views in this product, not cloud: no data there.
+                img = np.where((img >= 254.5) | (img <= 0.5), np.nan, img)
+                if "dqf" in vars_ and i == len(hours) - 1:
+                    q = np.squeeze(vars_["dqf"][0])
+                    u, c = np.unique(q, return_counts=True)
+                    meta["dqf_counts"] = {str(int(a)): int(b) for a, b in zip(u, c)}
                 # GMGSI stores infrared as a 0–255 picture scale ("BRIT", brighter = colder), not kelvin:
                 # T = 418 − B (B ≤ 176, T ≥ 242 K); T = 330 − B/2 (B > 176). Convert to kelvin.
                 img = np.where(img <= 176, 418.0 - img, 330.0 - img / 2.0).astype(np.float32)
@@ -364,6 +379,7 @@ def main() -> None:
         name = t.strftime("%Y%m%d%H")
         try:
             cov = cover_from_ir(eq, True, clear)
+            cov = np.where(EDGE > 0.0, cov, np.nan)
             if polar is not None:
                 both = np.isfinite(cov) & np.isfinite(pcov)
                 mix = np.where(both, cov * (1 - pw) + pcov * pw, np.where(np.isfinite(cov), cov, pcov))
