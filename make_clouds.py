@@ -160,7 +160,32 @@ def to_equirect(img: np.ndarray, lat: np.ndarray, lon: np.ndarray, W: int, H: in
     return out
 
 
-def cover_from_ir(t: np.ndarray, kelvin: bool) -> np.ndarray:
+def grid_check(lat: np.ndarray, lon: np.ndarray) -> dict:
+    out = {}
+    if lat.ndim == 2:
+        out["lat_std_along_rows_max"] = float(np.nanmax(np.nanstd(lat, axis=1)))
+        out["lon_std_along_cols_max"] = float(np.nanmax(np.nanstd(lon, axis=0)))
+        l1 = np.nanmean(lat, axis=1)
+        out["lat_row_monotonic_breaks"] = int((np.diff(np.sign(np.diff(l1))) != 0).sum())
+        bad = np.where(np.nanstd(lat, axis=1) > 0.05)[0]
+        out["rows_not_constant_lat"] = [int(bad.min()), int(bad.max()), int(bad.size)] if bad.size else []
+    return out
+
+
+def max_filter(a: np.ndarray, r: int) -> np.ndarray:
+    """Running maximum over a (2r+1)² window (NaN ignored), separable, wrapping in longitude."""
+    b = np.where(np.isfinite(a), a, -np.inf)
+    o = b.copy()
+    for k in range(1, r + 1):
+        o = np.maximum(o, np.maximum(np.roll(b, k, 1), np.roll(b, -k, 1)))
+    p = o.copy()
+    for k in range(1, r + 1):
+        p[k:] = np.maximum(p[k:], o[:-k]); p[:-k] = np.maximum(p[:-k], o[k:])
+    p[~np.isfinite(p)] = np.nan
+    return p
+
+
+def cover_from_ir(t: np.ndarray, kelvin: bool, clear: np.ndarray | None = None) -> np.ndarray:
     """Cloud amount 0…1 from infrared: clouds are colder than the ground under them. The clear-sky reference is
     the warm end of each latitude band (95th percentile), so cold winter land or high plateaus are not cloud."""
     v = t if kelvin else -t  # counts: brighter = colder, so flip to "warmer = larger"
@@ -174,7 +199,12 @@ def cover_from_ir(t: np.ndarray, kelvin: bool) -> np.ndarray:
             ref[y] = np.percentile(s, 95)
     span = 40.0 if kelvin else 0.16 * float(np.nanmax(t) - np.nanmin(t))
     lo = 6.0 if kelvin else span * 0.15
-    d = ref[:, None] - v
+    refm = np.broadcast_to(ref[:, None], v.shape)
+    if clear is not None:
+        # The warmest this place has been in the last 24 hours (with its neighbourhood) is its clear-sky
+        # temperature: cold winter land (Siberia, Canada, high plateaus) is then not taken for cloud.
+        refm = np.where(np.isfinite(clear), np.minimum(refm, clear + 2.0), refm)
+    d = refm - v
     c = np.clip((d - lo) / span, 0.0, 1.0)
     c = c * c * (3 - 2 * c)
     c[~np.isfinite(v)] = np.nan
@@ -189,15 +219,39 @@ GIBS_LAYERS = [  # combined in this order (NASA MODIS infrared, band 31 ≈ 11 �
 ]
 
 
+_CAPS: str | None = None
+
+
+def colormap_url(layer: str) -> str | None:
+    """The colormap link GIBS gives for a layer (in its WMTS capabilities document)."""
+    global _CAPS
+    if _CAPS is None:
+        try:
+            _CAPS = get("https://gibs.earthdata.nasa.gov/wmts/epsg4326/best/1.0.0/WMTSCapabilities.xml", 180).decode("utf-8", "replace")
+        except Exception as e:  # noqa: BLE001
+            meta["notes"].append(f"GIBS capabilities: {e}")
+            _CAPS = ""
+    i = _CAPS.find(f"<ows:Identifier>{layer}</ows:Identifier>")
+    if i < 0:
+        meta["notes"].append(f"GIBS layer not listed: {layer}")
+        return None
+    start = _CAPS.rfind("<Layer>", 0, i)
+    end = _CAPS.find("</Layer>", i)
+    links = re.findall(r'xlink:href="([^"]*colormaps[^"]*\.xml)"', _CAPS[start:end])
+    best = sorted(links, key=lambda u: ("v1.3" not in u, "v1.2" not in u, u))
+    return best[0] if best else None
+
+
 def gibs_colormap(layer: str) -> list[tuple[tuple[int, int, int], float]] | None:
     x = None
-    for v in ("v1.3", "v1.2", "v1.0"):
-        try:
-            x = ET.fromstring(get(f"https://gibs.earthdata.nasa.gov/colormaps/{v}/{layer}.xml", 60))
-            break
-        except Exception as e:  # noqa: BLE001
-            meta["notes"].append(f"colormap {v}/{layer}: {e}")
-    if x is None:
+    url = colormap_url(layer)
+    meta.setdefault("colormaps", {})[layer] = url
+    if not url:
+        return None
+    try:
+        x = ET.fromstring(get(url, 60))
+    except Exception as e:  # noqa: BLE001
+        meta["notes"].append(f"colormap {url}: {e}")
         return None
     out = []
     for e in x.iter():
@@ -279,13 +333,15 @@ def main() -> None:
     if polar is not None:
         pcov = cover_from_ir(polar[0], True)
     frames = []
+    temps: list[tuple[dt.datetime, np.ndarray]] = []
     for i, (t, key) in enumerate(hours):
-        name = t.strftime("%Y%m%d%H")
         try:
             vars_ = read_nc(get(f"{BUCKET}/{key}", 300))
             if i == len(hours) - 1:
                 meta["nc_structure"] = describe(vars_)
             vname, img, attrs, lat, lon = pick(vars_)
+            if i == len(hours) - 1:
+                meta["grid"] = grid_check(lat, lon)
             units = str(attrs.get("units", "")).lower()
             if "0-255" in str(attrs.get("long_name", "")) or np.nanmax(img) <= 255.5:
                 # GMGSI stores infrared as a 0–255 picture scale ("BRIT", brighter = colder), not kelvin:
@@ -294,20 +350,30 @@ def main() -> None:
                 kelvin = True
             else:
                 kelvin = units in ("k", "kelvin") or (np.nanmedian(img) > 150 and np.nanmax(img) < 350)
-            eq = to_equirect(img, lat, lon, W_BIG, H_BIG)
-            cov = cover_from_ir(eq, kelvin)
+            temps.append((t, to_equirect(img, lat, lon, W_BIG, H_BIG)))
+            meta["image_variable"] = vname
+            meta["kelvin"] = bool(kelvin)
+        except Exception:  # noqa: BLE001
+            meta["notes"].append(f"{key}: " + traceback.format_exc()[-600:])
+    clear = None
+    if temps:
+        with np.errstate(all="ignore"):
+            warmest = np.nanmax(np.stack([e for _, e in temps]), axis=0)
+        clear = max_filter(warmest, 12)  # about 2° around
+    for i, (t, eq) in enumerate(temps):
+        name = t.strftime("%Y%m%d%H")
+        try:
+            cov = cover_from_ir(eq, True, clear)
             if polar is not None:
                 both = np.isfinite(cov) & np.isfinite(pcov)
                 mix = np.where(both, cov * (1 - pw) + pcov * pw, np.where(np.isfinite(cov), cov, pcov))
                 cov = np.where(np.isfinite(cov) | np.isfinite(pcov), mix, np.nan)
             save(cov, f"{OUT}/frames/{name}.webp", W_LOOP, H_LOOP)
             frames.append({"t": t.strftime("%Y-%m-%dT%H:00Z"), "file": f"frames/{name}.webp"})
-            if i == len(hours) - 1:
+            if i == len(temps) - 1:
                 save(cov, f"{OUT}/latest.webp", W_BIG, H_BIG)
-                meta["image_variable"] = vname
-                meta["kelvin"] = bool(kelvin)
         except Exception:  # noqa: BLE001
-            meta["notes"].append(f"{key}: " + traceback.format_exc()[-600:])
+            meta["notes"].append(f"{name}: " + traceback.format_exc()[-600:])
     manifest = {
         "updated": meta["run"],
         "latest": frames[-1]["t"] if frames else None,
