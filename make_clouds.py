@@ -183,19 +183,21 @@ def cover_from_ir(t: np.ndarray, kelvin: bool) -> np.ndarray:
 
 # ---------------------------------------------------------------------------------------------------------------
 # NASA GIBS: polar caps from polar-orbiting satellites (several passes a day)
-GIBS_LAYERS = [  # tried in order; the first that answers with data is used
-    "VIIRS_NOAA20_Brightness_Temp_BandI5_Night", "VIIRS_NOAA20_Brightness_Temp_BandI5_Day",
-    "VIIRS_SNPP_Brightness_Temp_BandI5_Night", "VIIRS_SNPP_Brightness_Temp_BandI5_Day",
+GIBS_LAYERS = [  # combined in this order (NASA MODIS infrared, band 31 ≈ 11 µm)
     "MODIS_Terra_Brightness_Temp_Band31_Night", "MODIS_Terra_Brightness_Temp_Band31_Day",
     "MODIS_Aqua_Brightness_Temp_Band31_Night", "MODIS_Aqua_Brightness_Temp_Band31_Day",
 ]
 
 
 def gibs_colormap(layer: str) -> list[tuple[tuple[int, int, int], float]] | None:
-    try:
-        x = ET.fromstring(get(f"https://gibs.earthdata.nasa.gov/colormaps/v1.3/{layer}.xml", 60))
-    except Exception as e:  # noqa: BLE001
-        meta["notes"].append(f"colormap {layer}: {e}")
+    x = None
+    for v in ("v1.3", "v1.2", "v1.0"):
+        try:
+            x = ET.fromstring(get(f"https://gibs.earthdata.nasa.gov/colormaps/{v}/{layer}.xml", 60))
+            break
+        except Exception as e:  # noqa: BLE001
+            meta["notes"].append(f"colormap {v}/{layer}: {e}")
+    if x is None:
         return None
     out = []
     for e in x.iter():
@@ -285,7 +287,13 @@ def main() -> None:
                 meta["nc_structure"] = describe(vars_)
             vname, img, attrs, lat, lon = pick(vars_)
             units = str(attrs.get("units", "")).lower()
-            kelvin = units in ("k", "kelvin") or (np.nanmedian(img) > 150 and np.nanmax(img) < 350)
+            if "0-255" in str(attrs.get("long_name", "")) or np.nanmax(img) <= 255.5:
+                # GMGSI stores infrared as a 0–255 picture scale ("BRIT", brighter = colder), not kelvin:
+                # T = 418 − B (B ≤ 176, T ≥ 242 K); T = 330 − B/2 (B > 176). Convert to kelvin.
+                img = np.where(img <= 176, 418.0 - img, 330.0 - img / 2.0).astype(np.float32)
+                kelvin = True
+            else:
+                kelvin = units in ("k", "kelvin") or (np.nanmedian(img) > 150 and np.nanmax(img) < 350)
             eq = to_equirect(img, lat, lon, W_BIG, H_BIG)
             cov = cover_from_ir(eq, kelvin)
             if polar is not None:
