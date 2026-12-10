@@ -370,14 +370,15 @@ def main() -> None:
             meta["kelvin"] = bool(kelvin)
         except Exception:  # noqa: BLE001
             meta["notes"].append(f"{key}: " + traceback.format_exc()[-600:])
-    clear = None
-    if temps:
-        with np.errstate(all="ignore"):
-            warmest = np.nanmax(np.stack([e for _, e in temps]), axis=0)
-        clear = max_filter(warmest, 12)  # about 2° around
+    stack = np.stack([e for _, e in temps]) if temps else None
     for i, (t, eq) in enumerate(temps):
         name = t.strftime("%Y%m%d%H")
         try:
+            # Clear-sky temperature here and now: the warmest of the hours around this one (±4 h, so deserts that
+            # cool at night are compared with night-time ground, not with the afternoon), and of ~2° around.
+            with np.errstate(all="ignore"):
+                warm = np.nanmax(stack[max(0, i - 4): i + 5], axis=0)
+            clear = max_filter(warm, 12)
             cov = cover_from_ir(eq, True, clear)
             cov = np.where(EDGE > 0.0, cov, np.nan)
             if polar is not None:
