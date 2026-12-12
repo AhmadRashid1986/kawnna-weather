@@ -1,0 +1,128 @@
+{
+ "run": "2026-12-11T23:58:54+00:00",
+ "notes": [],
+ "hours_found": 24,
+ "image_variable": "data",
+ "kelvin": true,
+ "nc_structure": {
+  "data": {
+   "shape": [
+    1,
+    3000,
+    4999
+   ],
+   "dtype": "float32",
+   "attrs": {
+    "long_name": "0-255 Brightness Temperature",
+    "type": "VISR",
+    "coordinates": "lon lat",
+    "_FillValue": "[-9999.0]",
+    "units": "K"
+   },
+   "min": 24.0,
+   "max": 255.0
+  },
+  "dqf": {
+   "shape": [
+    1,
+    3000,
+    4999
+   ],
+   "dtype": "int8",
+   "attrs": {
+    "_FillValue": "[-128]",
+    "coordinates": "lon lat",
+    "long_name": "Data Quality Flag",
+    "type": "PRD",
+    "units": "1"
+   },
+   "min": -128.0,
+   "max": 20.0
+  },
+  "lat": {
+   "shape": [
+    3000,
+    4999
+   ],
+   "dtype": "float32",
+   "attrs": {
+    "long_name": "lat",
+    "units": "degrees_north",
+    "_FillValue": "[2143289344.0]",
+    "valid_range": "[-90.0, 90.0]",
+    "standard_name": "latitude"
+   },
+   "min": -72.73677062988281,
+   "max": 72.71540832519531
+  },
+  "lon": {
+   "shape": [
+    3000,
+    4999
+   ],
+   "dtype": "float32",
+   "attrs": {
+    "long_name": "lon",
+    "units": "degrees_east",
+    "_FillValue": "[2143289344.0]",
+    "valid_range": "[-180.0, 180.0]",
+    "standard_name": "longitude"
+   },
+   "min": -179.92837524414062,
+   "max": 179.99961853027344
+  },
+  "time": {
+   "shape": [
+    1
+   ],
+   "dtype": "int32",
+   "attrs": {
+    "CLASS": "DIMENSION_SCALE",
+    "NAME": "time",
+    "_Netcdf4Dimid": "0",
+    "long_name": "seconds since 1970-1-1 0:0:0",
+    "units": "seconds since 1970-1-1 0:0:0",
+    "calendar": "gregorian"
+   },
+   "min": 1797030000.0,
+   "max": 1797030000.0
+  },
+  "xc": {
+   "shape": [
+    4999
+   ],
+   "dtype": ">f4",
+   "attrs": {
+    "CLASS": "DIMENSION_SCALE",
+    "NAME": "This is a netCDF dimension but not a netCDF variable.      4999",
+    "_Netcdf4Dimid": "2"
+   },
+   "min": 0.0,
+   "max": 0.0
+  },
+  "yc": {
+   "shape": [
+    3000
+   ],
+   "dtype": ">f4",
+   "attrs": {
+    "CLASS": "DIMENSION_SCALE",
+    "NAME": "This is a netCDF dimension but not a netCDF variable.      3000",
+    "_Netcdf4Dimid": "1"
+   },
+   "min": 0.0,
+   "max": 0.0
+  }
+ },
+ "grid": {
+  "lat_std_along_rows_max": 1.9073486328125e-05,
+  "lon_std_along_cols_max": 0.007736144587397575,
+  "lat_row_monotonic_breaks": 0,
+  "rows_not_constant_lat": []
+ },
+ "dqf_counts": {
+  "-128": 4999,
+  "0": 14891784,
+  "20": 100217
+ }
+}
