@@ -2,6 +2,7 @@
 
 Sources (both free, public):
   * NOAA/NESDIS Global Mosaic of Geostationary Satellite Imagery (GMGSI), longwave infrared, hourly, ~60°N–60°S,
+    (also published as it is, ir_latest.webp, for the website's Earth "Infrared" view),
     from the NOAA Open Data Dissemination bucket on AWS (s3://noaa-gmgsi-pds, no account needed).
   * NASA GIBS (Global Imagery Browse Services), polar-orbiter infrared brightness temperature, for the polar caps
     the geostationary satellites cannot see well.
@@ -332,6 +333,18 @@ def save(cover: np.ndarray, path: str, W: int, H: int, weight: np.ndarray | None
     img.convert("RGBA").save(path, "WEBP", quality=82, method=6)
 
 
+def save_ir(t_k: np.ndarray, path: str) -> None:
+    """(Dec 26, Kawnna's Earth "Infrared" view) the newest hour's real infrared picture itself: brightness temperature
+    from 330 K (hot ground, black) to 180 K (the coldest cloud tops, white), 8 bits (0.6 K a step); alpha = real data
+    (the geostationary view ends near 70° N/S). The website colours it."""
+    with np.errstate(all="ignore"):
+        v = np.clip((330.0 - t_k) / 150.0, 0.0, 1.0)
+    ok = np.isfinite(t_k)
+    alpha = np.where(ok, 255.0, 0.0) * (EDGE if EDGE is not None and EDGE.shape[0] == t_k.shape[0] else 1.0)
+    img = Image.fromarray(np.stack([np.nan_to_num(v * 255, nan=0).astype(np.uint8), alpha.astype(np.uint8)], -1), "LA")
+    img.convert("RGBA").save(path, "WEBP", quality=92, method=6)
+
+
 def main() -> None:
     os.makedirs(f"{OUT}/frames", exist_ok=True)
     now = dt.datetime.now(dt.timezone.utc)
@@ -411,10 +424,18 @@ def main() -> None:
                 save(cov, f"{OUT}/latest.webp", W_BIG, H_BIG, weight)
         except Exception:  # noqa: BLE001
             meta["notes"].append(f"{name}: " + traceback.format_exc()[-600:])
+    ir = None
+    if temps:
+        try:
+            save_ir(temps[-1][1], f"{OUT}/ir_latest.webp")
+            ir = {"t": temps[-1][0].strftime("%Y-%m-%dT%H:00Z"), "file": "ir_latest.webp", "kelvin": [330, 180]}
+        except Exception:  # noqa: BLE001
+            meta["notes"].append("ir: " + traceback.format_exc()[-600:])
     manifest = {
         "updated": meta["run"],
         "latest": frames[-1]["t"] if frames else None,
         "frames": frames,
+        "ir": ir,
         "credit": "Clouds: NOAA/NESDIS GMGSI (NOAA Open Data Dissemination)" + ("; polar caps: NASA GIBS, part of EOSDIS." if meta.get("gibs_used") else "."),
     }
     with open(f"{OUT}/manifest.json", "w") as f:
